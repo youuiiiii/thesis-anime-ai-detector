@@ -1,20 +1,29 @@
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 import cv2
 import numpy as np
 import torch
-import torch.nn as nn
 from PIL import Image
+from torch import nn
 from torchvision import models, transforms
-
 
 CLASS_NAMES = ["ai", "human"]
 IMAGE_SIZE = 224
 FREQUENCY_SIZE = 64
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
 IMAGENET_STD = [0.229, 0.224, 0.225]
+
+
+def resize_like_training(image: Image.Image) -> Image.Image:
+    """Shrink an image exactly as the training code did.
+
+    The frequency maps must be made from this image, not from the original.
+    Shrinking changes the fine detail that those maps describe.
+    """
+    size = (IMAGE_SIZE, IMAGE_SIZE)
+    return image.convert("RGB").resize(size, Image.Resampling.BILINEAR)
 
 
 def build_image_tensor_transform() -> Callable:
@@ -163,39 +172,23 @@ def build_model(mode: str, num_classes: int = 2) -> nn.Module:
     raise ValueError("mode must be one of: resnet, dct, dct_rgb, fft, fft_rgb")
 
 
-def _frequency_map_for_mode(image: Image.Image, mode: str) -> torch.Tensor:
-    if mode == "dct":
-        return extract_dct_map_from_pil(image)
-    if mode == "dct_rgb":
-        return extract_dct_rgb_map_from_pil(image)
-    if mode == "fft":
-        return extract_fft_map_from_pil(image)
-    if mode == "fft_rgb":
-        return extract_fft_rgb_map_from_pil(image)
-
-    raise ValueError("frequency map is only available for frequency modes")
+def frequency_map(image: Image.Image, mode: str) -> torch.Tensor:
+    extract = {
+        "dct": extract_dct_map_from_pil,
+        "dct_rgb": extract_dct_rgb_map_from_pil,
+        "fft": extract_fft_map_from_pil,
+        "fft_rgb": extract_fft_rgb_map_from_pil,
+    }[mode]
+    return extract(image)
 
 
-def predict_image(image_pil: Image.Image, model: nn.Module, device: torch.device, mode: str = "fft_rgb") -> dict:
-    image = image_pil.convert("RGB").resize((IMAGE_SIZE, IMAGE_SIZE))
-    image_tensor = build_image_tensor_transform()(image).unsqueeze(0).to(device)
+@torch.inference_mode()
+def predict_image(image: Image.Image, model: nn.Module, device: torch.device, mode: str) -> float:
+    """Return the probability, from 0 to 1, that the image was made by AI."""
+    image = resize_like_training(image)
+    inputs = [build_image_tensor_transform()(image)]
+    if mode != "resnet":
+        inputs.append(frequency_map(image, mode))
 
-    with torch.no_grad():
-        if mode == "resnet":
-            outputs = model(image_tensor)
-        else:
-            frequency_map = _frequency_map_for_mode(image, mode).unsqueeze(0).to(device)
-            outputs = model(image_tensor, frequency_map)
-
-        probs = torch.softmax(outputs, dim=1)[0]
-
-    pred_idx = torch.argmax(probs).item()
-    predicted_label = CLASS_NAMES[pred_idx]
-
-    return {
-        "predicted_label": predicted_label,
-        "display_label": "AI-generated" if predicted_label == "ai" else "Human-created",
-        "confidence": float(probs[pred_idx].item()),
-        "prob_ai": float(probs[0].item()),
-        "prob_human": float(probs[1].item()),
-    }
+    outputs = model(*(tensor.unsqueeze(0).to(device) for tensor in inputs))
+    return outputs.softmax(dim=1)[0, CLASS_NAMES.index("ai")].item()

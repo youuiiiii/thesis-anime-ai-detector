@@ -1,7 +1,6 @@
-streamlit
-torch
-torchvision
-pillow
-numpy
-opencv-python-headless
-watchdog
+numpy>=1.26,<3
+opencv-python-headless>=4.10,<6
+pillow>=11,<13
+streamlit>=1.50,<2
+torch>=2.6,<3
+torchvision>=0.21,<1
